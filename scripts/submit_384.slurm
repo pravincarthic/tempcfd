@@ -22,8 +22,9 @@ export OMPI_MCA_btl_vader_single_copy_mechanism=none
 CFG=${1:-config/mach10_130kft.json}
 OUT=${2:-results/$SLURM_JOB_ID}
 
-srun --cpu-bind=cores python3 scripts/run_pse.py "$CFG" -o "$OUT"
+# build once:  make -C cpp mpi
+srun --cpu-bind=cores cpp/build/pse-nemo-mpi "$CFG" -o "$OUT"
 
 # 384 frequencies / 384 ranks -> one mode per rank, dynamic scheduling.
-# For fewer modes than ranks set parallel.group_size (e.g. 4) so each mode
-# is solved by a 4-rank group that splits the wall-normal direction.
+# Set parallel.batch 1 when there are about as many modes as ranks; with
+# fewer modes than ranks use OMP_NUM_THREADS > 1 and fewer ranks.

@@ -1,4 +1,4 @@
-"""The compiled kernels (native/pse_native.cu, CPU build) against the
+"""The compiled kernels (cpp/src/kernels.cu, CPU build) against the
 Python reference.  The CUDA build is the same source."""
 import numpy as np
 import pytest

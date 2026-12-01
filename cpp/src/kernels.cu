@@ -1,133 +1,23 @@
-// pse_native: per-station LPSE march, LST start (shift-invert Arnoldi +
-// bordered Newton) and far-field eigensolves for a batch of modes.
-//
-// Single source, two builds:
-//   nvcc -O3 -arch=sm_80 -shared -Xcompiler -fPIC  -> libpse_native_cuda.so
-//   g++  -O3 -fopenmp -x c++ -shared -fPIC         -> libpse_native_cpu.so
-//
-// Execution model: one cooperative "thread block" per mode.  Every routine
-// takes a Blk (thread id, thread count, shared scratch); loops are written
-//   for (e = tid; e < N; e += nt)   and separated by SYNC().
-// On the GPU a block has 256 threads (one CUDA block per mode); on the CPU
-// the same code runs with nt = 1 and OpenMP over the modes, which is how
-// the device code is verified without a GPU.  Small dense problems
-// (Schur decompositions, 24x24 far-field pencils, Ritz problems) run on
-// thread 0 of the block on workspace in global memory.
-//
-// Data layout (row major, complex as {re, im} pairs):
-//   J  [17][ny][nv][nv]   station Jacobians, key order of pse.jacobians.KEYS
-//   G  [ny][9][nv][nv]    node-offset operator blocks (column node = j + o - 4)
-//   vectors               [ny][nv] node major
-
-#include <cmath>
+// pse kernels: per-station batched LPSE march, LST start (shift-invert
+// Arnoldi + Schur Ritz pairs + bordered Newton), far-field eigensolves,
+// banded LU.  One CUDA thread block per mode; the same code runs with one
+// thread per block on the host (OpenMP over modes).
+#include "pse/core.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
-
 #ifdef __CUDACC__
-#define HD __host__ __device__
-#define DEV __device__
-#define SYNC() __syncthreads()
 #include <cuda_runtime.h>
-#else
-#define HD
-#define DEV
-#define SYNC()
 #endif
 
-// --------------------------------------------------------------- complex
-struct cd {
-    double r, i;
-};
-HD inline cd C(double r, double i = 0.0) { cd z; z.r = r; z.i = i; return z; }
-HD inline cd operator+(cd a, cd b) { return C(a.r + b.r, a.i + b.i); }
-HD inline cd operator-(cd a, cd b) { return C(a.r - b.r, a.i - b.i); }
-HD inline cd operator-(cd a) { return C(-a.r, -a.i); }
-HD inline cd operator*(cd a, cd b) { return C(a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r); }
-HD inline cd operator*(double s, cd a) { return C(s * a.r, s * a.i); }
-HD inline cd operator*(cd a, double s) { return C(s * a.r, s * a.i); }
-HD inline cd conjg(cd a) { return C(a.r, -a.i); }
-HD inline double cabs2(cd a) { return a.r * a.r + a.i * a.i; }
-HD inline double cabsv(cd a) { return hypot(a.r, a.i); }
-HD inline cd operator/(cd a, cd b) {
-    // Smith's algorithm
-    if (fabs(b.r) >= fabs(b.i)) {
-        double t = b.i / b.r, d = b.r + b.i * t;
-        return C((a.r + a.i * t) / d, (a.i - a.r * t) / d);
-    }
-    double t = b.r / b.i, d = b.r * t + b.i;
-    return C((a.r * t + a.i) / d, (a.i * t - a.r) / d);
-}
-HD inline cd operator/(cd a, double s) { return C(a.r / s, a.i / s); }
-HD inline cd& operator+=(cd& a, cd b) { a.r += b.r; a.i += b.i; return a; }
-HD inline cd& operator-=(cd& a, cd b) { a.r -= b.r; a.i -= b.i; return a; }
-HD inline cd csqrtz(cd z) {
-    double m = cabsv(z);
-    if (m == 0.0) return C(0.0);
-    double sr = sqrt(0.5 * (m + fabs(z.r)));
-    double si = 0.5 * z.i / sr;
-    if (z.r >= 0.0) return C(sr, si);
-    return C(fabs(si), z.i >= 0.0 ? sr : -sr);
-}
-HD inline cd cexpz(cd z) { double e = exp(z.r); return C(e * cos(z.i), e * sin(z.i)); }
-const double PI = 3.14159265358979323846;
-
-// --------------------------------------------------------- block helpers
-#define NT_MAX 256
-struct Blk {
-    int tid, nt;
-    double* sv;    // [NT_MAX]
-    int* si;       // [NT_MAX]
-    cd* sc;        // [NT_MAX]
-};
-
-DEV inline cd blk_sum(Blk& b, cd v) {
-    b.sc[b.tid] = v;
-    SYNC();
-    for (int s = 1; s < b.nt; s <<= 1) {
-        if ((b.tid % (2 * s)) == 0 && b.tid + s < b.nt) b.sc[b.tid] += b.sc[b.tid + s];
-        SYNC();
-    }
-    cd r = b.sc[0];
-    SYNC();
-    return r;
-}
-DEV inline double blk_max(Blk& b, double v) {
-    b.sv[b.tid] = v;
-    SYNC();
-    for (int s = 1; s < b.nt; s <<= 1) {
-        if ((b.tid % (2 * s)) == 0 && b.tid + s < b.nt && b.sv[b.tid + s] > b.sv[b.tid])
-            b.sv[b.tid] = b.sv[b.tid + s];
-        SYNC();
-    }
-    double r = b.sv[0];
-    SYNC();
-    return r;
-}
-// argmax |x| with smallest index on ties
-DEV inline int blk_argmax(Blk& b, double v, int idx) {
-    b.sv[b.tid] = v;
-    b.si[b.tid] = idx;
-    SYNC();
-    for (int s = 1; s < b.nt; s <<= 1) {
-        if ((b.tid % (2 * s)) == 0 && b.tid + s < b.nt) {
-            double w = b.sv[b.tid + s];
-            int k = b.si[b.tid + s];
-            if (w > b.sv[b.tid] || (w == b.sv[b.tid] && k < b.si[b.tid])) {
-                b.sv[b.tid] = w;
-                b.si[b.tid] = k;
-            }
-        }
-        SYNC();
-    }
-    int r = b.si[0];
-    SYNC();
-    return r;
+using namespace pse;
+namespace {
+HD inline cd csqrtz(cd z) { return csqrt(z); }
 }
 
 // --------------------------------------------------------------- context
-enum { K_GAM = 0, K_A, K_AX, K_AY, K_AZ, K_B, K_BX, K_BY, K_BZ,
-       K_C, K_CX, K_CY, K_CZ, K_EQ, K_EX, K_EY, K_EZ, NKEYS };
+enum { KK_GAM = 0, KK_A, KK_AX, KK_AY, KK_AZ, KK_B, KK_BX, KK_BY, KK_BZ,
+       KK_C, KK_CX, KK_CY, KK_CZ, KK_EQ, KK_EX, KK_EY, KK_EZ, NKEYS_K };
 
 struct Ctx {
     // sizes
@@ -210,24 +100,24 @@ HD inline Coef coef(const Ctx& c, int j, int a, int k, cd al, double be,
 #define JX(K) Jv(c.Jx, K, j, a, k, ny, nv)
     cd ia = C(-al.i, al.r);            // i alpha
     cd ib = C(0.0, be);
-    cd F0 = C(JJ(K_A)) + ia * JJ(K_AX) + ib * JJ(K_AZ);
-    cd G0 = C(JJ(K_B)) + ia * JJ(K_BX) + ib * JJ(K_BZ);
-    cd H0 = C(JJ(K_C)) + ia * JJ(K_CX) + ib * JJ(K_CZ);
-    cd E0 = C(JJ(K_EQ)) + ia * JJ(K_EX) + ib * JJ(K_EZ);
+    cd F0 = C(JJ(KK_A)) + ia * JJ(KK_AX) + ib * JJ(KK_AZ);
+    cd G0 = C(JJ(KK_B)) + ia * JJ(KK_BX) + ib * JJ(KK_BZ);
+    cd H0 = C(JJ(KK_C)) + ia * JJ(KK_CX) + ib * JJ(KK_CZ);
+    cd E0 = C(JJ(KK_EQ)) + ia * JJ(KK_EX) + ib * JJ(KK_EZ);
     double byy = with_y_beta ? by : 0.0;
-    cd dG0 = C(JY(K_B)) + ia * JY(K_BX) + C(0.0, byy * JJ(K_BZ) + be * JY(K_BZ));
+    cd dG0 = C(JY(KK_B)) + ia * JY(KK_BX) + C(0.0, byy * JJ(KK_BZ) + be * JY(KK_BZ));
     Coef r;
-    r.L0 = C(0.0, -om) * JJ(K_GAM) + ia * F0 + dG0 + ib * H0 + E0;
-    r.L1 = ia * JJ(K_AY) + G0 + C(JY(K_BY)) + ib * JJ(K_CY) + C(JJ(K_EY));
-    r.L2 = C(JJ(K_BY));
-    r.M0 = ia * JJ(K_AX) + F0 + C(JY(K_BX)) + ib * JJ(K_CX) + C(JJ(K_EX));
-    r.M1 = c.mixed ? C(JJ(K_AY) + JJ(K_BX)) : C(0.0);
+    r.L0 = C(0.0, -om) * JJ(KK_GAM) + ia * F0 + dG0 + ib * H0 + E0;
+    r.L1 = ia * JJ(KK_AY) + G0 + C(JY(KK_BY)) + ib * JJ(KK_CY) + C(JJ(KK_EY));
+    r.L2 = C(JJ(KK_BY));
+    r.M0 = ia * JJ(KK_AX) + F0 + C(JY(KK_BX)) + ib * JJ(KK_CX) + C(JJ(KK_EX));
+    r.M1 = c.mixed ? C(JJ(KK_AY) + JJ(KK_BX)) : C(0.0);
     if (nonpar) {
         cd idadx = C(-dadx.i, dadx.r);
-        r.L0 += C(JX(K_A)) + ia * JX(K_AX) + idadx * JJ(K_AX) +
-                C(0.0, bx * JJ(K_AZ) + be * JX(K_AZ));
-        r.L1 += C(JX(K_AY));
-        r.M0 += C(JX(K_AX));
+        r.L0 += C(JX(KK_A)) + ia * JX(KK_AX) + idadx * JJ(KK_AX) +
+                C(0.0, bx * JJ(KK_AZ) + be * JX(KK_AZ));
+        r.L1 += C(JX(KK_AY));
+        r.M0 += C(JX(KK_AX));
     }
 #undef JJ
 #undef JY
@@ -520,7 +410,7 @@ HD int farfield_rows_small(cd* R0, cd* R1, cd* R2, int m, const double* col,
 }
 
 // ------------------------------------------------------ operator assembly
-struct Mode {
+struct KMode {
     cd alpha;          // operator alpha
     cd far_alpha;      // alpha for the far-field rows
     double omega;
@@ -529,12 +419,14 @@ struct Mode {
     double cbl;        // BDF coefficient of q_i (march), 0 for LST
     double sst;        // stabilisation s
     int nonpar, with_M;
+    int m0 = 0;        // m = 0 NPSE mode: drop dp/dx from M (row u)
+    int neumann = 0;   // mean-flow distortion: Neumann far rows
 };
 
 // G = P (L + cbl (M + s L)) + Bw + far rows;  G2 = P (M + s L) if with_M.
 // Far rows (active variables of the last node) are rebuilt from the
 // asymptotic condition at far_alpha when far_mode == 1.
-DEV void assemble(const Ctx& c, Blk& b, const Mode& md, cd* G, cd* G2,
+DEV void assemble(const Ctx& c, Blk& b, const KMode& md, cd* G, cd* G2,
                  cd* scratch, int* iscr, int* far_fail) {
     const int ny = c.ny, nv = c.nv, nn = nv * nv;
     const size_t tot = (size_t)ny * 9 * nn;
@@ -543,6 +435,7 @@ DEV void assemble(const Ctx& c, Blk& b, const Mode& md, cd* G, cd* G2,
         int j = (int)(e / nn), a = (int)((e / nv) % nv), k = (int)(e % nv);
         Coef q = coef(c, j, a, k, md.alpha, md.beta[j], md.by[j], md.bx[j],
                       md.omega, md.dadx, md.nonpar, 1);
+        if (md.m0 && a == c.iu) q.M0 -= C(c.dpdq[j * nv + k]);
         for (int o = 0; o < 9; ++o) {
             double d1 = c.d1[j * 9 + o], d2 = c.d2[j * 9 + o];
             cd L = d1 * q.L1 + d2 * q.L2;
@@ -578,6 +471,16 @@ DEV void assemble(const Ctx& c, Blk& b, const Mode& md, cd* G, cd* G2,
     }
     SYNC();
     (void)tot;
+    if (md.neumann) {
+        const int jl = ny - 1;
+        for (int e = b.tid; e < c.na * 9 * nv; e += b.nt) {
+            int kk = e / (9 * nv), o = (e / nv) % 9, v = e % nv, ar = c.active[kk];
+            double d1 = c.d1[jl * 9 + o];
+            G[((size_t)(jl * 9 + o) * nv + ar) * nv + v] = C(v == ar ? d1 : 0.0);
+        }
+        SYNC();
+        return;
+    }
     if (c.far_mode != 1) return;
     // asymptotic far-field rows at the last node (thread 0)
     if (b.tid == 0) {
@@ -922,7 +825,7 @@ struct MarchOut {
 DEV void march_mode(const Ctx& c, int bm, Blk& b, const MarchIn& in, const MarchOut& out) {
     Work W = work_of(c, bm);
     const int n = c.n, ny = c.ny;
-    Mode md;
+    KMode md;
     md.omega = in.omega[bm];
     md.beta = in.beta + (size_t)bm * ny;
     md.by = in.by + (size_t)bm * ny;
@@ -974,10 +877,60 @@ DEV void march_mode(const Ctx& c, int bm, Blk& b, const MarchIn& in, const March
     SYNC();
 }
 
+// ------------------------------------------------- forced solve (NPSE)
+struct SolveIn {
+    const double *omega, *beta, *by, *bx, *s_stab;
+    const cd *alpha, *dadx, *past, *forcing;
+    const int *m0, *neumann;
+    double cbl;
+};
+DEV void solve_mode(const Ctx& c, int bm, Blk& b, const SolveIn& in, cd* qout, int* flags) {
+    Work W = work_of(c, bm);
+    const int n = c.n, ny = c.ny, nv = c.nv;
+    KMode md;
+    md.omega = in.omega[bm];
+    md.beta = in.beta + (size_t)bm * ny;
+    md.by = in.by + (size_t)bm * ny;
+    md.bx = in.bx + (size_t)bm * ny;
+    md.cbl = in.cbl;
+    md.sst = in.s_stab[bm];
+    md.nonpar = c.nonparallel;
+    md.with_M = 1;
+    md.alpha = in.alpha[bm];
+    md.far_alpha = md.alpha;
+    md.dadx = in.dadx[bm];
+    md.m0 = in.m0[bm];
+    md.neumann = in.neumann[bm];
+    int ff = 0, fl = 0;
+    assemble(c, b, md, W.G, W.G1, W.small, W.ism, &ff);
+    if (ff) fl |= 2;
+    const cd* past = in.past + (size_t)bm * n;
+    const cd* fo = in.forcing + (size_t)bm * n;
+    cd* rhs = W.v1;
+    band_mv(c, b, W.G1, past, rhs);
+    for (int e = b.tid; e < n; e += b.nt) {
+        int j = e / nv, a = e % nv;
+        cd s = C(0.0);
+        for (int r = 0; r < nv; ++r) {
+            double p = c.Pn[((size_t)j * nv + a) * nv + r];
+            if (p != 0.0) s += p * fo[j * nv + r];
+        }
+        rhs[e] = -(rhs[e] + s);
+    }
+    SYNC();
+    row_scale(c, b, W.G, W.rrow);
+    if (band_factor(c, b, W.G, W.rrow, W)) fl |= 1;
+    scaled_solve(c, b, W, rhs, W.v2, W.v3);
+    for (int e = b.tid; e < n; e += b.nt) qout[(size_t)bm * n + e] = W.v2[e];
+    if (b.tid == 0) flags[bm] = fl;
+    SYNC();
+}
+
 // ---------------------------------------------------------- LST start
 struct LstIn {
     const double *omega, *beta, *by;
     const cd* sigma;
+    const cd* qguess;        // non-null: Newton from (sigma, qguess) only
     int k, m, newton_it;
     double c_lo, c_hi, ff_max, pwall_min, u_e, newton_tol, d_rel;
 };
@@ -1008,7 +961,7 @@ DEV void lst_op(const Ctx& c, Blk& b, Work& W, cd s, const cd* v, cd* x) {
 // assemble the parallel operator at alpha (far rows at far_alpha) into G
 DEV void assemble_lst(const Ctx& c, Blk& b, Work& W, cd alpha, cd far_alpha,
                      double om, const double* be, const double* by, int* ff) {
-    Mode md;
+    KMode md;
     md.alpha = alpha;
     md.far_alpha = far_alpha;
     md.omega = om;
@@ -1032,6 +985,17 @@ DEV void lst_mode(const Ctx& c, int bm, Blk& b, const LstIn& in, const LstOut& o
     const cd sg = in.sigma[bm];
     double* od = out.diag + 8 * bm;
     int ff = 0;
+    cd best_a = C(0.0);
+    cd* xbest = W.v1;
+    int have = 0;
+    if (in.qguess) {
+        for (int e = b.tid; e < n; e += b.nt) xbest[e] = in.qguess[(size_t)bm * n + e];
+        SYNC();
+        best_a = sg;
+        have = 1;
+        goto newton;
+    }
+    {
     // A(s) with far rows frozen at s, and the projected A1, A2 (far rows 0)
     assemble_lst(c, b, W, sg, sg, om, be, by, &ff);
     for (int e = b.tid; e < ny * nn; e += b.nt) {
@@ -1145,10 +1109,7 @@ DEV void lst_mode(const Ctx& c, int bm, Blk& b, const LstIn& in, const LstOut& o
     // evaluate candidates: alpha = s + 1/theta, Ritz vector x1 = V_m y (top)
     int kk = in.k < mm ? in.k : mm;
     double best_score = 1e300;
-    cd best_a = C(0.0);
     cd* xr = W.v2;
-    cd* xbest = W.v1;
-    int have = 0;
     for (int t = 0; ok && t < kk; ++t) {
         int idx = order[t];
         cd thv = th[idx];
@@ -1178,6 +1139,8 @@ DEV void lst_mode(const Ctx& c, int bm, Blk& b, const LstIn& in, const LstOut& o
             have = 1;
         }
     }
+    }
+newton:
     if (!have) {
         if (b.tid == 0) od[0] = 0.0;
         SYNC();
@@ -1304,6 +1267,13 @@ __global__ void k_lst(Ctx c, LstIn in, LstOut out) {
     Blk b{(int)threadIdx.x, (int)blockDim.x, sv, si, sc};
     lst_mode(c, blockIdx.x, b, in, out);
 }
+__global__ void k_solve(Ctx c, SolveIn in, cd* q, int* fl) {
+    __shared__ double sv[NT_MAX];
+    __shared__ int si[NT_MAX];
+    __shared__ cd sc[NT_MAX];
+    Blk b{(int)threadIdx.x, (int)blockDim.x, sv, si, sc};
+    solve_mode(c, blockIdx.x, b, in, q, fl);
+}
 static void* dmalloc(size_t n) { void* p = nullptr; if (n) cudaMalloc(&p, n); return p; }
 static void dfree(void* p) { if (p) cudaFree(p); }
 static void h2d(void* d, const void* h, size_t n) { if (n) cudaMemcpy(d, h, n, cudaMemcpyHostToDevice); }
@@ -1367,7 +1337,7 @@ void* pse_create(int Bmax, int ny, int nv, int m_nodes, int kryl_m) {
     c.work = (cd*)dmalloc(sizeof(cd) * c.wsize * Bmax);
     c.iwork = (int*)dmalloc(sizeof(int) * c.isize * Bmax);
     c.dwork = (double*)dmalloc(sizeof(double) * c.dsize * Bmax);
-    size_t J = (size_t)NKEYS * ny * nv * nv;
+    size_t J = (size_t)NKEYS_K * ny * nv * nv;
     c.J = (double*)dmalloc(8 * J);
     c.Jy = (double*)dmalloc(8 * J);
     c.Jx = (double*)dmalloc(8 * J);
@@ -1408,7 +1378,7 @@ void pse_set_station(void* hp, const double* J, const double* Jy, const double* 
     Handle* h = (Handle*)hp;
     Ctx& c = h->c;
     const int ny = c.ny, nv = c.nv;
-    size_t Js = 8 * (size_t)NKEYS * ny * nv * nv;
+    size_t Js = 8 * (size_t)NKEYS_K * ny * nv * nv;
     h2d(c.J, J, Js); h2d(c.Jy, Jy, Js); h2d(c.Jx, Jx, Js);
     h2d(c.d1, d1, 8 * ny * 9); h2d(c.d2, d2, 8 * ny * 9);
     h2d(c.Pn, Pn, 8 * (size_t)ny * nv * nv);
@@ -1477,6 +1447,54 @@ int pse_march(void* hp, int B, const double* omega, const double* beta,
     return 0;
 }
 
+// (P (L + cbl Mt) + BC) q = -P (Mt past + forcing) for every mode of the batch
+int pse_solve(void* hp, int B, const double* omega, const double* beta, const double* by,
+              const double* bx, const double* s_stab, const double* alpha,
+              const double* dadx, const int* m0, const int* neumann, const double* past,
+              const double* forcing, double cbl, double* q_out, int* flags) {
+    Handle* h = (Handle*)hp;
+    Ctx& c = h->c;
+    if (B > c.Bmax) return -1;
+    const int ny = c.ny, n = c.n;
+    size_t nd = (size_t)B * (2 + 3 * ny);
+    double* din = grow(h->d_in, h->d_in_sz, nd);
+    h2d(din, omega, 8 * B);
+    h2d(din + B, beta, 8 * (size_t)B * ny);
+    h2d(din + B + (size_t)B * ny, by, 8 * (size_t)B * ny);
+    h2d(din + B + 2 * (size_t)B * ny, bx, 8 * (size_t)B * ny);
+    h2d(din + B + 3 * (size_t)B * ny, s_stab, 8 * B);
+    size_t ncin = (size_t)B * (2 + 2 * n);
+    cd* cin = grow(h->d_cin, h->d_cin_sz, ncin);
+    h2d(cin, alpha, 16 * B);
+    h2d(cin + B, dadx, 16 * B);
+    h2d(cin + 2 * B, past, 16 * (size_t)B * n);
+    h2d(cin + 2 * B + (size_t)B * n, forcing, 16 * (size_t)B * n);
+    cd* cout = grow(h->d_cout, h->d_cout_sz, (size_t)B * (1 + n));
+    int* iout = grow(h->d_iout, h->d_iout_sz, (size_t)3 * B);
+    h2d(iout + B, m0, 4 * B);
+    h2d(iout + 2 * B, neumann, 4 * B);
+    SolveIn in;
+    in.omega = din; in.beta = din + B; in.by = din + B + (size_t)B * ny;
+    in.bx = din + B + 2 * (size_t)B * ny; in.s_stab = din + B + 3 * (size_t)B * ny;
+    in.alpha = cin; in.dadx = cin + B; in.past = cin + 2 * B;
+    in.forcing = cin + 2 * B + (size_t)B * n;
+    in.m0 = iout + B; in.neumann = iout + 2 * B; in.cbl = cbl;
+#ifdef __CUDACC__
+    k_solve<<<B, NT_MAX>>>(c, in, cout, iout);
+    if (cudaDeviceSynchronize() != cudaSuccess) return -2;
+#else
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int bm = 0; bm < B; ++bm) {
+        double sv[1]; int si[1]; cd sc[1];
+        Blk b{0, 1, sv, si, sc};
+        solve_mode(c, bm, b, in, cout, iout);
+    }
+#endif
+    d2h(q_out, cout, 16 * (size_t)B * n);
+    d2h(flags, iout, 4 * B);
+    return 0;
+}
+
 // LST start for every mode of the batch
 int pse_lst(void* hp, int B, const double* omega, const double* beta,
             const double* by, const double* sigma, int k, int m,
@@ -1497,7 +1515,7 @@ int pse_lst(void* hp, int B, const double* omega, const double* beta,
     double* dout = grow(h->d_dout, h->d_dout_sz, (size_t)8 * B);
     LstIn in;
     in.omega = din; in.beta = din + B; in.by = din + B + (size_t)B * ny;
-    in.sigma = cin; in.k = k; in.m = m; in.newton_it = newton_it;
+    in.sigma = cin; in.qguess = nullptr; in.k = k; in.m = m; in.newton_it = newton_it;
     in.c_lo = c_lo; in.c_hi = c_hi; in.ff_max = ff_max; in.pwall_min = pwall_min;
     in.u_e = u_e; in.newton_tol = newton_tol; in.d_rel = d_rel;
     LstOut out;
@@ -1506,6 +1524,48 @@ int pse_lst(void* hp, int B, const double* omega, const double* beta,
     k_lst<<<B, NT_MAX>>>(c, in, out);
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) return -2;
+#else
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int bm = 0; bm < B; ++bm) {
+        double sv[1]; int si[1]; cd sc[1];
+        Blk b{0, 1, sv, si, sc};
+        lst_mode(c, bm, b, in, out);
+    }
+#endif
+    d2h(alpha_out, cout, 16 * B);
+    d2h(q_out, cout + B, 16 * (size_t)B * n);
+    d2h(diag_out, dout, 8 * (size_t)8 * B);
+    return 0;
+}
+
+// Newton continuation from given (alpha, vector) for every mode of the batch
+int pse_lst_newton(void* hp, int B, const double* omega, const double* beta,
+                   const double* by, const double* alpha0, const double* qguess,
+                   double u_e, double newton_tol, int newton_it, double d_rel,
+                   double* alpha_out, double* q_out, double* diag_out) {
+    Handle* h = (Handle*)hp;
+    Ctx& c = h->c;
+    if (B > c.Bmax) return -1;
+    const int ny = c.ny, n = c.n;
+    double* din = grow(h->d_in, h->d_in_sz, (size_t)B * (1 + 2 * ny));
+    h2d(din, omega, 8 * B);
+    h2d(din + B, beta, 8 * (size_t)B * ny);
+    h2d(din + B + (size_t)B * ny, by, 8 * (size_t)B * ny);
+    cd* cin = grow(h->d_cin, h->d_cin_sz, (size_t)B * (1 + n));
+    h2d(cin, alpha0, 16 * B);
+    h2d(cin + B, qguess, 16 * (size_t)B * n);
+    cd* cout = grow(h->d_cout, h->d_cout_sz, (size_t)B * (1 + n));
+    double* dout = grow(h->d_dout, h->d_dout_sz, (size_t)8 * B);
+    LstIn in;
+    in.omega = din; in.beta = din + B; in.by = din + B + (size_t)B * ny;
+    in.sigma = cin; in.qguess = cin + B; in.k = 0; in.m = 0; in.newton_it = newton_it;
+    in.c_lo = 0; in.c_hi = 0; in.ff_max = 0; in.pwall_min = 0;
+    in.u_e = u_e; in.newton_tol = newton_tol; in.d_rel = d_rel;
+    LstOut out;
+    out.alpha = cout; out.q = cout + B; out.diag = dout;
+#ifdef __CUDACC__
+    k_lst<<<B, NT_MAX>>>(c, in, out);
+    if (cudaDeviceSynchronize() != cudaSuccess) return -2;
 #else
 #pragma omp parallel for schedule(dynamic, 1)
     for (int bm = 0; bm < B; ++bm) {
@@ -1556,7 +1616,7 @@ int pse_debug(void* hp, const double* omega, const double* beta, const double* b
     double sv[1]; int si[1]; cd sc[1];
     Blk b{0, 1, sv, si, sc};
     Work W = work_of(c, 0);
-    Mode md;
+    KMode md;
     md.omega = omega[0]; md.beta = beta; md.by = by; md.bx = bx;
     md.alpha = *(const cd*)alpha; md.far_alpha = md.alpha;
     md.dadx = (md.alpha - *(const cd*)ha) / dx;

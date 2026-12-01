@@ -10,17 +10,17 @@
 
 set -euo pipefail
 module purge
-module load gcc openmpi cuda python     # site-specific; needs cupy-cuda12x
+module load gcc openmpi cuda           # site-specific
 
-export PSE_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-export PSE_BACKEND=gpu
+export OMP_NUM_THREADS=1
 # several ranks share each A100 through MPS (one daemon per node)
 srun --ntasks-per-node=1 nvidia-cuda-mps-control -d || true
 
 CFG=${1:-config/su2_nemo_air7_gpu.json}
 OUT=${2:-results/$SLURM_JOB_ID}
-# build once:  make -C native cuda   (nvcc, sm_80)
-# lockstep batches of 64 modes per rank through the native CUDA kernels
-srun --cpu-bind=cores python3 scripts/run_pse.py "$CFG" -o "$OUT"
+# build once:  make -C cpp cuda   (nvcc sm_80, MPI)
+# batches of parallel.batch modes per rank through the CUDA kernels;
+# rank r uses GPU local_rank % n_gpus
+srun --cpu-bind=cores cpp/build/pse-nemo-cuda "$CFG" -o "$OUT"
 
 srun --ntasks-per-node=1 bash -c 'echo quit | nvidia-cuda-mps-control' || true

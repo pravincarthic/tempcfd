@@ -1,7 +1,9 @@
-"""ctypes front end of native/pse_native.cu.
+"""ctypes front end of the C++/CUDA kernels in cpp/ (verification of the
+C++ code against this Python reference; production runs use the
+cpp/build/pse-nemo executables directly).
 
-    libpse_native_cpu.so   g++ -fopenmp build (verification, CPU runs)
-    libpse_native_cuda.so  nvcc build for A100 (sm_80)
+    cpp/build/libpse.so       g++ -fopenmp build   (make -C cpp)
+    cpp/build/libpse_cuda.so  nvcc build for A100  (make -C cpp cuda)
 
 One call per station marches a whole batch of modes (`NativeMarcher`), one
 call finds the initial LST modes of a batch (`lst_batch`).  Python only
@@ -19,7 +21,8 @@ from .pse import PSEResult, bdf_coefficients
 from . import jacobians as jac
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_SRC = os.path.join(_HERE, os.pardir, "native")
+_SRC = os.path.normpath(os.path.join(_HERE, os.pardir, "cpp"))
+_BUILD = os.path.join(_SRC, "build")
 _LIB = {}
 
 _D = ct.POINTER(ct.c_double)
@@ -27,12 +30,11 @@ _I = ct.POINTER(ct.c_int)
 
 
 def build_cpu(force=False):
-    so = os.path.join(_SRC, "libpse_native_cpu.so")
-    src = os.path.join(_SRC, "pse_native.cu")
-    if force or not os.path.exists(so) or \
-            os.path.getmtime(so) < os.path.getmtime(src):
-        subprocess.check_call(["g++", "-O3", "-fopenmp", "-x", "c++",
-                               "-std=c++17", "-shared", "-fPIC", src, "-o", so])
+    so = os.path.join(_BUILD, "libpse.so")
+    cmd = ["make", "-s", "-C", _SRC, "build/libpse.so"]
+    if force:
+        cmd.insert(1, "-B")
+    subprocess.check_call(cmd)
     return so
 
 
@@ -40,12 +42,12 @@ def load(kind=None):
     """kind: 'cpu' | 'cuda' (default: PSE_NATIVE env, else cuda if the
     library exists, else cpu)."""
     kind = kind or os.environ.get("PSE_NATIVE") or (
-        "cuda" if os.path.exists(os.path.join(_SRC, "libpse_native_cuda.so"))
+        "cuda" if os.path.exists(os.path.join(_BUILD, "libpse_cuda.so"))
         else "cpu")
     if kind in _LIB:
         return _LIB[kind]
     so = build_cpu() if kind == "cpu" else \
-        os.path.join(_SRC, "libpse_native_cuda.so")
+        os.path.join(_BUILD, "libpse_cuda.so")
     lib = ct.CDLL(so)
     lib.pse_create.restype = ct.c_void_p
     lib.pse_create.argtypes = [ct.c_int] * 5

@@ -13,14 +13,23 @@ stabilisation `M -> M + s L`, and NPSE by harmonic balance with mean-flow
 distortion. Krypton's perfect-gas `(u, v, w, p, T)` equations are replaced
 by the full 12-variable AIR-7 TTv system.
 
+The solver is C++/CUDA (`cpp/`); the Python package `pse/` is kept as the
+reference implementation the C++ code is tested against.
+
 ```
-pip install -r requirements.txt
-python3 -m pytest tests -q                                   # ~1 min
-python3 scripts/run_pse.py config/mach10_130kft.json         # similarity base flow
-python3 scripts/run_pse.py config/su2_nemo_air7.json         # SU2-NEMO base flow
-python3 scripts/run_pse.py config/npse_mach10.json           # NPSE
-mpirun -n 384 python3 scripts/run_pse.py config/su2_nemo_air7.json
+make -C cpp                    # CPU (OpenMP): cpp/build/pse-nemo
+make -C cpp mpi                # CPU + MPI:    cpp/build/pse-nemo-mpi
+make -C cpp cuda               # A100 sm_80 + MPI: cpp/build/pse-nemo-cuda
+cpp/build/pse-nemo config/mach10_130kft.json          # similarity base flow
+cpp/build/pse-nemo config/su2_nemo_air7.json          # SU2-NEMO base flow
+cpp/build/pse-nemo config/npse_mach10.json            # NPSE
+mpirun -n 384 cpp/build/pse-nemo-mpi config/su2_nemo_air7.json
+pip install -r requirements.txt && python3 -m pytest tests -q   # verification
 ```
+
+Same JSON configuration and command-line options as the Python driver
+(`-o`, `--su2-solution`, `--su2-mesh`, `--analysis`, `--library`, `--nf`,
+`--batch`, `--dump-config`).
 
 ## State and equations
 
@@ -195,59 +204,56 @@ The device code path is tested with NumPy/SciPy standing in for CuPy; it
 has not been run on an A100 here (no GPU in this environment). Jacobian
 evaluation stays on the CPU (it is now done once per node).
 
-**Native kernels** (`parallel.native = true`, with `lockstep` and
-`batch`): `native/pse_native.cu`, one C++/CUDA source, built as
-`libpse_native_cuda.so` (`make -C native cuda`, nvcc, sm_80) or
-`libpse_native_cpu.so` (`make -C native cpu`, built automatically).
-Per station, one kernel launch marches the whole batch, one CUDA thread
-block per mode:
+**C++/CUDA code** (`cpp/`, no Python at run time):
 
-* operator assembly from the shared Jacobians in node-offset blocks,
-  boundary rows, equilibration;
-* far-field Riccati rows from the 23 x 23 pencil: shift-invert, complex
-  Schur decomposition (Hessenberg + shifted QR) and triangular
-  eigenvectors, in the kernel;
-* banded LU with partial pivoting on 4-node super-blocks (48 x 48), then
-  the alpha update and the mode diagnostics.
+| file | content |
+|---|---|
+| `include/pse/gas.hpp` | SU2TCLib and Mutation++ AIR-7 TTv thermochemistry and transport (host and device) |
+| `include/pse/flux.hpp` | fluxes, sources, complex-step Jacobians |
+| `src/baseflow.cpp`, `src/numerics.cpp` | atmosphere, Taylor-Maccoll, similarity base flow, grid, B-splines, ODEs |
+| `src/su2.cpp` | `.su2` mesh, restart CSV and binary, ILES averaging, Delaunay sampling, GCV wall spline |
+| `src/jacstore.cu` | station Jacobians, one CUDA kernel or OpenMP |
+| `src/kernels.cu` | batched march, LST start, Newton tracking, NPSE forced solves, far-field eigensolves |
+| `src/solver.cpp`, `src/npse.cpp` | boundary operators, LPSE and LST drivers, NPSE harmonic balance |
+| `src/driver.cpp`, `src/io.cpp` | JSON config, MPI scheduler, `.npz` and CSV output |
 
-The initial LST of every mode is one more launch: shift-invert Arnoldi on
-the companion operator through the same banded LU, in equilibrated
-variables; Ritz pairs from the in-kernel Schur solver; filtering; bordered
-Newton with the alpha-dependent far field. Python runs once per station,
-never inside the alpha iterations, the Arnoldi process or the eigensolves.
+All modes run through the batched kernels: one kernel launch per station
+marches a whole batch (`parallel.batch`, one CUDA block per mode); the LST
+start is one launch per batch (shift-invert Arnoldi, in-kernel Schur
+eigensolver, bordered Newton). On the CPU the same source runs with OpenMP
+over the modes of a batch (`OMP_NUM_THREADS`). MPI: batches are pulled from
+a fetch-and-add counter on rank 0, base-flow Jacobians are computed once per
+node into MPI-3 shared memory, results are gathered on rank 0.
+`parallel.group_size`, `lockstep`, `native` and `backend` are ignored by the
+executables (the CUDA build is the GPU back end). Outputs keep the Python
+keys; `.h5` names are written as `.npz`.
 
-The kernels are written so that the same code runs with one thread per
-block on the CPU (OpenMP over modes). That build is what is tested here:
-far-field rows agree with the Python version to 1e-10, the LST start to
-1e-10 in alpha, the march to 1e-11 in alpha and 1e-10 in N, and the
-driver's N envelope is identical. The CUDA build compiles (device code
-through ptxas for sm_80, no register spills) but has not been run: there
-is no GPU in this environment. Use `batch` 32-128 per A100; each mode needs
-about 21 MB of device workspace at ny = 161.
+Agreement with the Python reference (`tests/test_cpp.py`): Jacobians
+1e-11, similarity base flow 1e-10, LPSE alpha 1e-11 and N 5e-10, LST
+tracking 7e-12, NPSE 1e-9, Delaunay identical to Qhull on random points,
+SU2 base flow 1e-7 (limited by the GCV smoothing parameter, found to the
+optimiser tolerance 1e-5). On structured meshes with exactly cocircular
+cells the triangulation, and therefore the linear interpolation inside such
+cells, can differ from Qhull's arbitrary choice. Whole runs of the
+executable reproduce `pse.driver` output files to 2e-7, the difference
+coming from the Taylor-Maccoll edge state (1e-8). The MPI build gives
+bit-identical results to the serial build.
 
-Two findings from this port, also fixed in the Python path:
+Timing, 4 modes, 7 stations, ny 101, 4-core box: Python driver 20 s, C++
+10.4 s on one thread, 4.9 s on four.
 
-* The shift-invert companion solve in the original Arnoldi was unscaled;
-  with unknowns spanning ~20 decades it lost several digits, and the
-  far-field energy fraction of a correct trapped mode could come out at
-  2e-3 instead of 3e-7, so the mode was rejected (e.g. 155 kHz at
-  x = 0.6 m). Both paths now work on the equilibrated operator; sweeps
-  that previously lost some band-edge modes now keep them.
-* In the native banded solve, all row interchanges are applied before the
-  forward substitution (LAPACK getrs order), matching how the factor is
-  stored.
-
-`pse/lockstep.py` + `pse/batched.py` remain as the NumPy/CuPy reference
-of the batched algorithm.
+The CUDA build passes clang's device and host compilation for sm_80
+(`make -C cpp check-cuda`) but has not been run: there is no GPU in this
+environment. Use `batch` 32-128 per A100; each mode needs about 21 MB of
+device workspace at ny = 161. Mutation++ transport is evaluated with the
+SU2TCLib formulas (the Python fallback without the Mutation++ module).
 
 `scripts/submit_384.slurm` (CPU), `scripts/submit_a100.slurm` (GPU),
-`scripts/scaling_benchmark.py --backend cpu|gpu [--no-share]`,
-`mpiexec -n 4 python3 tests/mpi_check.py` (Schur solver, scheduler,
-shared Jacobians).
+`mpiexec -n 4 python3 tests/mpi_check.py` (Python MPI paths).
 
 ## Outputs
 
-* LST/LPSE: `pse_modes.h5` (or `.npz`), `n_factor_envelope.csv`
+* LST/LPSE: `pse_modes.npz` (`mode_NNNNN/x`, `alpha`, `N`, ...), `n_factor_envelope.csv`
 * NPSE: `npse.npz` with `alpha_m_n`, `u_max_m_n`, `T_max_m_n`, `p_wall_m_n`,
   `N_m_n` per mode
 * `baseflow.npz`
