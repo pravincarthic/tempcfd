@@ -19,7 +19,8 @@ srun --ntasks-per-node=1 nvidia-cuda-mps-control -d || true
 
 CFG=${1:-config/su2_nemo_air7_gpu.json}
 OUT=${2:-results/$SLURM_JOB_ID}
-# lockstep batches of 64 modes per rank, all solves on the GPU
+# build once:  make -C native cuda   (nvcc, sm_80)
+# lockstep batches of 64 modes per rank through the native CUDA kernels
 srun --cpu-bind=cores python3 scripts/run_pse.py "$CFG" -o "$OUT"
 
 srun --ntasks-per-node=1 bash -c 'echo quit | nvidia-cuda-mps-control' || true

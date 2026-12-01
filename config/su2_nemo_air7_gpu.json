@@ -60,7 +60,8 @@
     "group_size": 1,
     "backend": "gpu",
     "lockstep": true,
-    "batch": 64
+    "batch": 64,
+    "native": true
   },
   "output": {
     "directory": "results/su2_nemo_air7"

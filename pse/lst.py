@@ -148,17 +148,32 @@ def spatial_modes(ops, bcop, beta, omega, sigma, k=12, far_alpha=None,
     Z = sps.csr_matrix((n, n), dtype=complex)
     P = sps.bmat([[A0, A1], [Z, I]], format="csc")
     Q = sps.bmat([[Z, -A2], [I, Z]], format="csc")
-    lu = backend.factor(P - sigma * Q)
+    # Equilibrated shift-invert operator D^-1 (P - s Q)^-1 Q D, D = diag of
+    # reference values of the primitive variables (a similarity: same
+    # eigenvalues).  The unknowns span ~20 decades; without this the
+    # companion solve and the Krylov basis lose several digits and the
+    # eigenvector structure used for mode identification is unreliable.
+    g = ops.model.gas
+    qe = np.real(ops.q)
+    qref = reference_values(ops.model, ops.q, max(abs(qe[g.i_u]).max(), 1.0),
+                            max(qe[g.i_T].max(), 1.0))
+    cc = np.concatenate([np.tile(qref, ops.grid.ny)] * 2)
+    Ms = (P - sigma * Q) @ sps.diags(cc)
+    rn = np.abs(Ms).max(axis=1).toarray().ravel()
+    rn[rn == 0.0] = 1.0
+    rr = 1.0 / rn
+    lu = backend.factor(sps.diags(rr) @ Ms)
     cnt = [0]
 
     def mv(v):
         cnt[0] += 1
         if cnt[0] % 50 == 0:
             progress.poke()
-        return lu.solve(Q @ v)
+        return lu.solve(rr * (Q @ (cc * v)))
     OP = spla.LinearOperator((2 * n, 2 * n), matvec=mv, dtype=complex)
     vals, vecs = spla.eigs(OP, k=k, which="LM",
                            v0=np.random.default_rng(0).normal(size=2 * n))
+    vecs = vecs * cc[:, None]
     return sigma + 1.0 / vals, vecs[:n]
 
 

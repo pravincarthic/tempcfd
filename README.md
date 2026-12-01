@@ -195,22 +195,50 @@ The device code path is tested with NumPy/SciPy standing in for CuPy; it
 has not been run on an A100 here (no GPU in this environment). Jacobian
 evaluation stays on the CPU (it is now done once per node).
 
-**Lockstep batched march** (`parallel.lockstep = true`, `parallel.batch`):
-a batch of modes is marched station by station together. Each mode's
-operator is assembled directly as node-offset blocks from the shared
-Jacobians; grouping 4 nodes into 48 x 48 super-blocks makes the system
-block tridiagonal, solved by batched banded LU with partial pivoting
-(`pse/batched.py`): a CUDA kernel factors each 96 x 48 pivoting panel
-(one thread block per mode) and the trailing updates are batched FP64
-GEMMs (cuBLAS, A100 tensor cores). Work per solve drops from the dense
-O((ny NV)^3) to O(nb S^3), about 300x less at ny = 161. The same code runs
-with NumPy on the CPU, which is how it is verified: alpha agrees with the
-per-mode march to 1e-11 and the N envelope is identical. The CUDA panel
-kernel checks itself against the array-op version on first use and falls
-back if they disagree. It has not been compiled or run on a GPU here.
-On a CPU the per-mode path with SuperLU is faster; use lockstep with
-`backend = "gpu"`, batch 32-128 per GPU. The LST start of each mode
-(Arnoldi) and the 23 x 23 far-field eigenproblems stay on the host.
+**Native kernels** (`parallel.native = true`, with `lockstep` and
+`batch`): `native/pse_native.cu`, one C++/CUDA source, built as
+`libpse_native_cuda.so` (`make -C native cuda`, nvcc, sm_80) or
+`libpse_native_cpu.so` (`make -C native cpu`, built automatically).
+Per station, one kernel launch marches the whole batch, one CUDA thread
+block per mode:
+
+* operator assembly from the shared Jacobians in node-offset blocks,
+  boundary rows, equilibration;
+* far-field Riccati rows from the 23 x 23 pencil: shift-invert, complex
+  Schur decomposition (Hessenberg + shifted QR) and triangular
+  eigenvectors, in the kernel;
+* banded LU with partial pivoting on 4-node super-blocks (48 x 48), then
+  the alpha update and the mode diagnostics.
+
+The initial LST of every mode is one more launch: shift-invert Arnoldi on
+the companion operator through the same banded LU, in equilibrated
+variables; Ritz pairs from the in-kernel Schur solver; filtering; bordered
+Newton with the alpha-dependent far field. Python runs once per station,
+never inside the alpha iterations, the Arnoldi process or the eigensolves.
+
+The kernels are written so that the same code runs with one thread per
+block on the CPU (OpenMP over modes). That build is what is tested here:
+far-field rows agree with the Python version to 1e-10, the LST start to
+1e-10 in alpha, the march to 1e-11 in alpha and 1e-10 in N, and the
+driver's N envelope is identical. The CUDA build compiles (device code
+through ptxas for sm_80, no register spills) but has not been run: there
+is no GPU in this environment. Use `batch` 32-128 per A100; each mode needs
+about 21 MB of device workspace at ny = 161.
+
+Two findings from this port, also fixed in the Python path:
+
+* The shift-invert companion solve in the original Arnoldi was unscaled;
+  with unknowns spanning ~20 decades it lost several digits, and the
+  far-field energy fraction of a correct trapped mode could come out at
+  2e-3 instead of 3e-7, so the mode was rejected (e.g. 155 kHz at
+  x = 0.6 m). Both paths now work on the equilibrated operator; sweeps
+  that previously lost some band-edge modes now keep them.
+* In the native banded solve, all row interchanges are applied before the
+  forward substitution (LAPACK getrs order), matching how the factor is
+  stored.
+
+`pse/lockstep.py` + `pse/batched.py` remain as the NumPy/CuPy reference
+of the batched algorithm.
 
 `scripts/submit_384.slurm` (CPU), `scripts/submit_a100.slurm` (GPU),
 `scripts/scaling_benchmark.py --backend cpu|gpu [--no-share]`,

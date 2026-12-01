@@ -188,8 +188,13 @@ def run(cfg, verbose=True):
 
     nbatch = int(pc.get("batch", 0) or 0)
     if kind == "lpse" and pc.get("lockstep", False) and nbatch > 0:
-        from .lockstep import LockstepMarcher
-        lm = LockstepMarcher(solver)
+        if pc.get("native", False):
+            from .native import NativeMarcher
+            lm = NativeMarcher(solver, bmax=nbatch, local_rank=par.local_rank)
+            par.log("pse native kernels %s" % lm.backend)
+        else:
+            from .lockstep import LockstepMarcher
+            lm = LockstepMarcher(solver)
         chunks = [order[k:k + nbatch] for k in range(0, len(order), nbatch)]
         par.log("pse lockstep batches of %d modes, %d batches"
                 % (nbatch, len(chunks)))

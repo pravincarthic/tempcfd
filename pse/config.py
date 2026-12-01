@@ -110,6 +110,7 @@ DEFAULTS = {
         "share_jacobians": True,       # base-flow Jacobians once per node
         "lockstep": False,             # LPSE: march batches of modes together
         "batch": 32,                   # modes per lockstep batch (GPU: 32-128)
+        "native": False,               # compiled kernels (native/): CPU or CUDA
     },
     "output": {
         "directory": "results",

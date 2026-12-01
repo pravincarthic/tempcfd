@@ -49,7 +49,7 @@ def envelope(records, x_grid=None):
         x_grid = np.linspace(lo, hi, 400)
     env = np.full_like(x_grid, -np.inf)
     best = np.full(x_grid.shape, np.nan)
-    for _, r, _ in records:
+    for _, r, _ in sorted(records, key=lambda t: t[0]):   # ties: lowest index
         x = np.asarray(r["x"])
         if x.size < 2:
             continue
